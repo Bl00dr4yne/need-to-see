@@ -8,7 +8,9 @@ import os
 import queue
 import re
 import socket
+import ssl
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -20,6 +22,25 @@ try:
     locale.setlocale(locale.LC_NUMERIC, "C")
 except locale.Error:
     pass
+
+IS_WIN = sys.platform.startswith("win")
+IS_MAC = sys.platform == "darwin"
+MONO_FONT = "Consolas" if IS_WIN else ("Menlo" if IS_MAC else "DejaVu Sans Mono")
+
+if IS_WIN:
+    _base_dir = os.path.dirname(os.path.abspath(__file__))
+    for _dll_dir in (
+        _base_dir,
+        os.path.join(_base_dir, "mpv"),
+        r"C:\Program Files\VideoLAN\VLC",
+        r"C:\Program Files (x86)\VideoLAN\VLC",
+    ):
+        if os.path.isdir(_dll_dir):
+            try:
+                os.add_dll_directory(_dll_dir)
+            except Exception:
+                pass
+            os.environ["PATH"] = _dll_dir + os.pathsep + os.environ.get("PATH", "")
 
 try:
     import mpv
@@ -155,6 +176,7 @@ class ProbeReport:
     host: str = ""
     port: int = 554
     path: str = "/"
+    use_tls: bool = False
     reachable: bool = False
     connect_ms: float = 0.0
     vpn_interfaces: list = field(default_factory=list)
@@ -179,17 +201,60 @@ class ProbeReport:
 
 
 TUN_PREFIXES = ("tun", "wg", "tap", "ppp")
+WIN_VPN_RE = re.compile(r"(wireguard|wintun|openvpn|tap|tun|ppp|zerotier|tailscale|vpn|anyconnect|forti)", re.IGNORECASE)
+
+
+def default_port_for_scheme(scheme):
+    return 322 if (scheme or "").lower() == "rtsps" else 554
 
 
 def detect_vpn_interfaces():
     found = []
+    if IS_WIN:
+        try:
+            res = subprocess.run(
+                ["ipconfig"],
+                capture_output=True,
+                timeout=2.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            txt = res.stdout.decode("utf-8", errors="ignore")
+            if not txt.strip():
+                txt = res.stdout.decode("cp866", errors="ignore")
+            cur_name = ""
+            has_ip = False
+            disconnected = False
+            for raw_ln in txt.splitlines():
+                ln = raw_ln.rstrip()
+                if not ln:
+                    continue
+                if not raw_ln[0].isspace() and ln.endswith(":"):
+                    if cur_name and has_ip and not disconnected and WIN_VPN_RE.search(cur_name):
+                        found.append(cur_name)
+                    cur_name = ln[:-1].strip()
+                    has_ip = False
+                    disconnected = False
+                else:
+                    low = ln.lower()
+                    if "media disconnected" in low or "отключен" in low:
+                        disconnected = True
+                    elif "ipv4" in low or "ip-адрес" in low or "address" in low:
+                        if re.search(r"\d+\.\d+\.\d+\.\d+", ln):
+                            has_ip = True
+            if cur_name and has_ip and not disconnected and WIN_VPN_RE.search(cur_name):
+                found.append(cur_name)
+        except Exception:
+            pass
+        return found
+
     try:
         for iface in sorted(os.listdir("/sys/class/net")):
             if not iface.startswith(TUN_PREFIXES):
                 continue
             state_path = f"/sys/class/net/{iface}/operstate"
             try:
-                state = open(state_path, "r", encoding="utf-8").read().strip().lower()
+                with open(state_path, "r", encoding="utf-8") as fh:
+                    state = fh.read().strip().lower()
             except Exception:
                 state = "unknown"
             if state != "down":
@@ -337,7 +402,7 @@ class SDPParser:
 
     @staticmethod
     def _resolve_control(ctrl, content_base, base_url):
-        if ctrl.lower().startswith("rtsp://"):
+        if ctrl.lower().startswith(("rtsp://", "rtsps://")):
             return ctrl
         base = content_base or base_url
         if not base:
@@ -351,19 +416,30 @@ class SDPParser:
 
 class RTSPWire:
     @staticmethod
-    def connect(host, port, timeout):
+    def connect(host, port, timeout, use_tls=False):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(timeout)
         t0 = time.monotonic()
         try:
             sock.connect((host, port))
+            ms = (time.monotonic() - t0) * 1000.0
+            if use_tls:
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+                sni_host = None
+                try:
+                    ipaddress.ip_address(host)
+                except ValueError:
+                    sni_host = host or None
+                sock = ctx.wrap_socket(sock, server_hostname=sni_host)
         except Exception:
             try:
                 sock.close()
             except Exception:
                 pass
             raise
-        return sock, (time.monotonic() - t0) * 1000.0
+        return sock, ms
 
     @staticmethod
     def send_request(sock, method, uri, cseq, user_agent, extra_headers=None):
@@ -383,7 +459,6 @@ class RTSPWire:
         deadline = time.monotonic() + timeout
 
         while True:
-            # Skip any interleaved RTP `$` packets if reading next RTSP reply
             while buf.startswith(b"$"):
                 while len(buf) < 4:
                     rem = deadline - time.monotonic()
@@ -495,22 +570,24 @@ class RTSPProbe:
         if "://" not in text:
             text = f"rtsp://{text}:554/11"
         parsed = urlparse(text)
+        scheme = (parsed.scheme or "rtsp").lower()
         if not parsed.path:
-            port_part = f":{parsed.port}" if parsed.port else ":554"
+            port_part = f":{parsed.port}" if parsed.port else f":{default_port_for_scheme(scheme)}"
             auth_part = ""
             if parsed.username is not None:
                 pwd = parsed.password or ""
                 auth_part = f"{parsed.username}:{pwd}@"
-            return f"rtsp://{auth_part}{parsed.hostname}{port_part}/11"
+            return f"{scheme}://{auth_part}{parsed.hostname}{port_part}/11"
         return text
 
     @staticmethod
     def strip_auth_url(parsed):
-        port = parsed.port or 554
+        scheme = (parsed.scheme or "rtsp").lower()
+        port = parsed.port or default_port_for_scheme(scheme)
         path = parsed.path or "/"
         if parsed.query:
             path += "?" + parsed.query
-        return f"rtsp://{parsed.hostname}:{port}{path}", path
+        return f"{scheme}://{parsed.hostname}:{port}{path}", path
 
     def _send_read(self, sock, method, uri, cseq, ua, extra_headers=None, carry=b""):
         RTSPWire.send_request(sock, method, uri, cseq, ua, extra_headers)
@@ -575,10 +652,12 @@ class RTSPProbe:
     def probe(self, raw_url, _redirect_depth=0):
         url = self.normalize_url(raw_url)
         parsed = urlparse(url)
+        scheme = (parsed.scheme or "rtsp").lower()
+        use_tls = scheme == "rtsps"
         host = parsed.hostname or ""
-        port = parsed.port or 554
+        port = parsed.port or default_port_for_scheme(scheme)
         clean_url, rel_path = self.strip_auth_url(parsed)
-        report = ProbeReport(url=url, host=host, port=port, path=rel_path)
+        report = ProbeReport(url=url, host=host, port=port, path=rel_path, use_tls=use_tls)
 
         if not host:
             report.error_reason = "invalid rtsp url"
@@ -590,12 +669,18 @@ class RTSPProbe:
         session_id = ""
         carry = b""
 
+        def _reconnect():
+            s, _ = RTSPWire.connect(host, port, self.timeout, use_tls=use_tls)
+            return s, 1, b""
+
         try:
-            self._log("info", f"connecting to {host}:{port}...")
-            sock, ms = RTSPWire.connect(host, port, self.timeout)
+            proto_note = " (tls)" if use_tls else ""
+            self._log("info", f"connecting to {host}:{port}{proto_note}...")
+            sock, ms = RTSPWire.connect(host, port, self.timeout, use_tls=use_tls)
             report.reachable = True
             report.connect_ms = ms
-            self._log("gold", f"tcp connected ({ms:.0f} ms)")
+            conn_kind = "tls connected" if use_tls else "tcp connected"
+            self._log("gold", f"{conn_kind} ({ms:.0f} ms)")
             if ms <= 2.5 and is_external_ip(host):
                 vpns = detect_vpn_interfaces()
                 report.vpn_interfaces = vpns
@@ -603,6 +688,10 @@ class RTSPProbe:
                     self._log("sand", f"vpn is enabled ({', '.join(vpns)}) — {ms:.0f} ms tcp via tunnel/proxy")
                 else:
                     self._log("sand", f"note: {ms:.0f} ms tcp on external ip (possible local proxy)")
+        except ssl.SSLError as e:
+            report.error_reason = f"tls handshake error: {e}"
+            self._log("err", report.error_reason)
+            return self._build_plan(report)
         except ConnectionRefusedError:
             report.error_reason = f"port {port} closed (connection refused)"
             self._log("err", report.error_reason)
@@ -634,24 +723,19 @@ class RTSPProbe:
                         report.auth_scheme = auth.scheme
                     if "close" in opt.headers.get("connection", "").lower():
                         sock.close()
-                        sock, _ = RTSPWire.connect(host, port, self.timeout)
-                        cseq = 1
-                        carry = b""
+                        sock, cseq, carry = _reconnect()
                     break
-                except (EOFError, ConnectionResetError, BrokenPipeError, socket.timeout):
+                except (EOFError, ConnectionResetError, BrokenPipeError, socket.timeout, ssl.SSLError):
                     try:
                         sock.close()
                     except Exception:
                         pass
-                    sock, _ = RTSPWire.connect(host, port, self.timeout)
-                    cseq = 1
-                    carry = b""
+                    sock, cseq, carry = _reconnect()
                 except ValueError as e:
                     report.error_reason = str(e)
                     self._log("err", report.error_reason)
                     return self._build_plan(report)
 
-            # DESCRIBE: try full URI -> relative URI, and alternate User-Agents if 400/403/drop
             desc = None
             attempts = [
                 (clean_url, False, USER_AGENTS[0]),
@@ -662,9 +746,7 @@ class RTSPProbe:
             ]
             for idx_try, (desc_uri, is_rel, ua) in enumerate(attempts):
                 if sock is None:
-                    sock, _ = RTSPWire.connect(host, port, self.timeout)
-                    cseq = 1
-                    carry = b""
+                    sock, cseq, carry = _reconnect()
 
                 headers = {"Accept": "application/sdp"}
                 if auth.scheme:
@@ -673,7 +755,7 @@ class RTSPProbe:
                 try:
                     frame, carry = self._send_read(sock, "DESCRIBE", desc_uri, cseq, ua, headers, carry=carry)
                     cseq += 1
-                except (EOFError, ConnectionResetError, BrokenPipeError, socket.timeout) as e:
+                except (EOFError, ConnectionResetError, BrokenPipeError, socket.timeout, ssl.SSLError) as e:
                     try:
                         sock.close()
                     except Exception:
@@ -697,7 +779,7 @@ class RTSPProbe:
 
                 if frame.status in (301, 302) and "location" in frame.headers and _redirect_depth < 2:
                     loc = frame.headers["location"].strip()
-                    if loc.lower().startswith("rtsp://"):
+                    if loc.lower().startswith(("rtsp://", "rtsps://")):
                         self._log("sand", f"redirect {frame.status} -> {loc}")
                         sock.close()
                         sock = None
@@ -709,9 +791,7 @@ class RTSPProbe:
                     self._log("sand", f"DESCRIBE -> 401 ({auth.scheme}), sending credentials...")
                     if "close" in frame.headers.get("connection", "").lower():
                         sock.close()
-                        sock, _ = RTSPWire.connect(host, port, self.timeout)
-                        cseq = 1
-                        carry = b""
+                        sock, cseq, carry = _reconnect()
                     auth_hdr = auth.build_header("DESCRIBE", desc_uri)
                     frame, carry = self._send_read(
                         sock,
@@ -779,16 +859,14 @@ class RTSPProbe:
             self._log("gold", f"DESCRIBE -> 200 OK | {codec}, {audio}, {sprop}{extra_s}")
 
             setup_uri = report.sdp.video_control or effective_base
-            if report.dialect_relative_uri and setup_uri.lower().startswith("rtsp://"):
+            if report.dialect_relative_uri and setup_uri.lower().startswith(("rtsp://", "rtsps://")):
                 sp = urlparse(setup_uri)
                 setup_uri = sp.path + (f"?{sp.query}" if sp.query else "")
 
             if "close" in desc.headers.get("connection", "").lower() or sock is None:
                 if sock:
                     sock.close()
-                sock, _ = RTSPWire.connect(host, port, self.timeout)
-                cseq = 1
-                carry = b""
+                sock, cseq, carry = _reconnect()
 
             tcp_hdr = {"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"}
             if auth.scheme:
@@ -808,10 +886,9 @@ class RTSPProbe:
                     session_id = setup.headers.get("session", "").split(";", 1)[0].strip()
                     self._log("gold", "SETUP TCP -> 200 OK")
 
-                    # Multi-track SETUP for audio if present in SDP (strict NVRs need all tracks before PLAY)
                     if session_id and report.sdp.audio_control:
                         audio_uri = report.sdp.audio_control
-                        if report.dialect_relative_uri and audio_uri.lower().startswith("rtsp://"):
+                        if report.dialect_relative_uri and audio_uri.lower().startswith(("rtsp://", "rtsps://")):
                             ap = urlparse(audio_uri)
                             audio_uri = ap.path + (f"?{ap.query}" if ap.query else "")
                         aud_hdr = {
@@ -830,7 +907,6 @@ class RTSPProbe:
                         except Exception:
                             pass
 
-                    # Deep check: PLAY + real RTP packet sniff
                     if session_id:
                         play_hdr = {"Session": session_id, "Range": "npt=0.000-"}
                         if auth.scheme:
@@ -861,7 +937,7 @@ class RTSPProbe:
                         except Exception as e:
                             self._log("sand", f"PLAY probe note: {e}")
 
-                elif setup.status == 461:
+                elif setup.status == 461 and not use_tls:
                     report.tcp_supported = False
                     if not self.allow_udp:
                         self._log("sand", "SETUP TCP -> 461 (requires UDP; udp is off)")
@@ -870,9 +946,7 @@ class RTSPProbe:
                     self._log("sand", "SETUP TCP -> 461 (unsupported), trying UDP...")
                     if "close" in setup.headers.get("connection", "").lower():
                         sock.close()
-                        sock, _ = RTSPWire.connect(host, port, self.timeout)
-                        cseq = 1
-                        carry = b""
+                        sock, cseq, carry = _reconnect()
                     udp_hdr = {"Transport": "RTP/AVP;unicast;client_port=51400-51401"}
                     if auth.scheme:
                         udp_hdr["Authorization"] = auth.build_header("SETUP", setup_uri)
@@ -923,7 +997,7 @@ class RTSPProbe:
         ua = report.dialect_user_agent or USER_AGENTS[0]
         quirky = report.dialect_relative_uri or report.dialect_missing_cseq or ua != USER_AGENTS[0]
 
-        if report.tcp_supported is False and report.udp_supported:
+        if report.tcp_supported is False and report.udp_supported and not report.use_tls:
             if allow_udp:
                 if HAS_VLC:
                     cands.append(PlaybackCandidate("vlc", "udp", boost, False, USER_AGENTS[1], "udp only"))
@@ -931,13 +1005,14 @@ class RTSPProbe:
                     cands.append(PlaybackCandidate("mpv", "udp", boost, False, ua, "udp fallback"))
                     cands.append(PlaybackCandidate("mpv", "udp", True, True, ua, "udp + genpts"))
         elif report.tcp_supported is True and report.rtp_packets == 0:
-            # PLAY timed out or sent 0 RTP bytes despite full SETUP -> run short verification only
             report.dead_media_suspected = True
             if HAS_VLC:
                 cands.append(PlaybackCandidate("vlc", "tcp", True, False, USER_AGENTS[1], "quick live555 check", timeout=4.5))
             if HAS_MPV:
                 cands.append(PlaybackCandidate("mpv", "tcp", True, True, ua, "quick genpts check", timeout=4.5))
-            if allow_udp and report.udp_supported is not False and HAS_MPV:
+            if report.use_tls and HAS_MPV:
+                cands.append(PlaybackCandidate("relay", "tcp", True, True, ua, "quick tls relay check", timeout=4.5))
+            if allow_udp and not report.use_tls and report.udp_supported is not False and HAS_MPV:
                 cands.append(PlaybackCandidate("mpv", "udp", True, True, ua, "quick udp check", timeout=4.5))
         else:
             if quirky and HAS_MPV:
@@ -949,17 +1024,18 @@ class RTSPProbe:
                 cands.append(PlaybackCandidate("vlc", "tcp", boost, False, USER_AGENTS[1], "live555 tcp"))
             if not quirky and HAS_MPV:
                 cands.append(PlaybackCandidate("relay", "tcp", True, True, ua, "local python relay"))
-            if allow_udp and report.udp_supported is not False:
+            if allow_udp and not report.use_tls and report.udp_supported is not False:
                 if HAS_MPV:
                     cands.append(PlaybackCandidate("mpv", "udp", boost, True, ua, "udp fallback"))
                 if HAS_VLC:
                     cands.append(PlaybackCandidate("vlc", "udp", boost, False, USER_AGENTS[1], "vlc udp"))
-            if HAS_MPV:
+            if HAS_MPV and not report.use_tls:
                 cands.append(PlaybackCandidate("mpv", "http", True, True, ua, "rtsp over http"))
 
         report.candidates = cands
         codec = report.sdp.video_codec or "video"
-        report.summary = f"{codec} | {'TCP' if report.tcp_supported is not False else 'UDP'}"
+        proto = "RTSPS" if report.use_tls else ("TCP" if report.tcp_supported is not False else "UDP")
+        report.summary = f"{codec} | {proto}"
         return report
 
 
@@ -999,15 +1075,19 @@ class RTSPRelay:
 
     def _connect_upstream(self):
         parsed = urlparse(self.target_url)
+        scheme = (parsed.scheme or "rtsp").lower()
+        use_tls = scheme == "rtsps"
         host = parsed.hostname
-        port = parsed.port or 554
+        port = parsed.port or default_port_for_scheme(scheme)
         clean_url, rel_path = RTSPProbe.strip_auth_url(parsed)
         ua = self.report.dialect_user_agent or USER_AGENTS[0]
         auth = RTSPAuthHelper(parsed.username or "", parsed.password or "")
 
-        sock, _ = RTSPWire.connect(host, port, self.timeout)
-        cseq = 1
-        carry = b""
+        def _open():
+            s, _ = RTSPWire.connect(host, port, self.timeout, use_tls=use_tls)
+            return s, 1, b""
+
+        sock, cseq, carry = _open()
 
         try:
             RTSPWire.send_request(sock, "OPTIONS", clean_url, cseq, ua)
@@ -1017,17 +1097,13 @@ class RTSPRelay:
                 auth.parse_challenge(opt.headers["www-authenticate"])
             if "close" in opt.headers.get("connection", "").lower():
                 sock.close()
-                sock, _ = RTSPWire.connect(host, port, self.timeout)
-                cseq = 1
-                carry = b""
+                sock, cseq, carry = _open()
         except Exception:
             try:
                 sock.close()
             except Exception:
                 pass
-            sock, _ = RTSPWire.connect(host, port, self.timeout)
-            cseq = 1
-            carry = b""
+            sock, cseq, carry = _open()
 
         desc_uri = rel_path if self.report.dialect_relative_uri else clean_url
         hdrs = {"Accept": "application/sdp"}
@@ -1040,9 +1116,7 @@ class RTSPRelay:
             auth.parse_challenge(desc.headers["www-authenticate"])
             if "close" in desc.headers.get("connection", "").lower():
                 sock.close()
-                sock, _ = RTSPWire.connect(host, port, self.timeout)
-                cseq = 1
-                carry = b""
+                sock, cseq, carry = _open()
             RTSPWire.send_request(
                 sock,
                 "DESCRIBE",
@@ -1064,12 +1138,10 @@ class RTSPRelay:
 
         if "close" in desc.headers.get("connection", "").lower():
             sock.close()
-            sock, _ = RTSPWire.connect(host, port, self.timeout)
-            cseq = 1
-            carry = b""
+            sock, cseq, carry = _open()
 
         setup_uri = sdp_info.video_control or effective_base
-        if self.report.dialect_relative_uri and setup_uri.lower().startswith("rtsp://"):
+        if self.report.dialect_relative_uri and setup_uri.lower().startswith(("rtsp://", "rtsps://")):
             sp = urlparse(setup_uri)
             setup_uri = sp.path + (f"?{sp.query}" if sp.query else "")
 
@@ -1086,7 +1158,7 @@ class RTSPRelay:
 
         if session_id and sdp_info.audio_control:
             audio_uri = sdp_info.audio_control
-            if self.report.dialect_relative_uri and audio_uri.lower().startswith("rtsp://"):
+            if self.report.dialect_relative_uri and audio_uri.lower().startswith(("rtsp://", "rtsps://")):
                 ap = urlparse(audio_uri)
                 audio_uri = ap.path + (f"?{ap.query}" if ap.query else "")
             ahdr = {"Transport": "RTP/AVP/TCP;unicast;interleaved=2-3", "Session": session_id}
@@ -1099,7 +1171,6 @@ class RTSPRelay:
             except Exception:
                 pass
 
-        # Normalize SDP for localhost mpv: strip audio track so interleaved 0-1 matches single track cleanly
         norm_lines = []
         skip_audio = False
         has_v_ctrl = False
@@ -1196,7 +1267,6 @@ class RTSPRelay:
                     cli.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {lcseq}\r\n\r\n".encode())
                     return
 
-            # Pump exact `$` interleaved RTP/RTCP frames from upstream -> mpv cleanly
             up_buf = carry
             carry = b""
 
@@ -1406,14 +1476,17 @@ class VideoController:
             lavf_opts.extend(["probesize=10000000", "analyzeduration=10000000"])
         if cand.genpts:
             lavf_opts.append("fflags=+genpts+discardcorrupt")
+        if url.lower().startswith("rtsps://"):
+            lavf_opts.append("tls_verify=0")
 
         eof_or_err = threading.Event()
         err_msg = ""
 
         try:
+            vo_drv = "gpu" if (IS_WIN or IS_MAC) else "x11"
             player = mpv.MPV(
                 wid=str(self.wid),
-                vo="x11",
+                vo=vo_drv,
                 hwdec="auto-safe",
                 keep_open="no",
                 cache="yes",
@@ -1471,7 +1544,7 @@ class VideoController:
         if not HAS_VLC:
             return False, "python-vlc unavailable"
 
-        args = ["--quiet", "--no-xlib", "--network-caching=1000"]
+        args = ["--quiet", "--network-caching=1000"]
         if cand.transport == "tcp":
             args.append("--rtsp-tcp")
         else:
@@ -1482,7 +1555,12 @@ class VideoController:
         try:
             inst = vlc.Instance(*args)
             mp = inst.media_player_new()
-            mp.set_xwindow(self.wid)
+            if IS_WIN:
+                mp.set_hwnd(self.wid)
+            elif IS_MAC:
+                mp.set_nsobject(self.wid)
+            else:
+                mp.set_xwindow(self.wid)
             media = inst.media_new(url)
             mp.set_media(media)
             media.release()
@@ -1556,27 +1634,46 @@ def bind_entry_clipboard(entry: tk.Entry):
             entry.delete(tk.SEL_FIRST, tk.SEL_LAST)
         return "break"
 
-    entry.bind("<<Paste>>", do_paste)
-    entry.bind("<Shift-Insert>", do_paste)
-    entry.bind("<Control-v>", do_paste)
-    entry.bind("<Control-V>", do_paste)
-    entry.bind("<Control-Cyrillic_em>", do_paste)
-    entry.bind("<Control-Cyrillic_EM>", do_paste)
+    for seq, fn in (
+        ("<<Paste>>", do_paste),
+        ("<Shift-Insert>", do_paste),
+        ("<Control-v>", do_paste),
+        ("<Control-V>", do_paste),
+        ("<Control-a>", do_select_all),
+        ("<Control-A>", do_select_all),
+        ("<Control-c>", do_copy),
+        ("<Control-C>", do_copy),
+        ("<Control-x>", do_cut),
+        ("<Control-X>", do_cut),
+    ):
+        entry.bind(seq, fn)
 
-    entry.bind("<Control-a>", do_select_all)
-    entry.bind("<Control-A>", do_select_all)
-    entry.bind("<Control-Cyrillic_ef>", do_select_all)
-    entry.bind("<Control-Cyrillic_EF>", do_select_all)
+    if IS_WIN:
+        def _win_ctrl_key(event):
+            if not (event.state & 0x4):
+                return None
+            actions = {65: do_select_all, 67: do_copy, 86: do_paste, 88: do_cut}
+            fn = actions.get(event.keycode)
+            if fn is not None:
+                return fn()
+            return None
 
-    entry.bind("<Control-c>", do_copy)
-    entry.bind("<Control-C>", do_copy)
-    entry.bind("<Control-Cyrillic_es>", do_copy)
-    entry.bind("<Control-Cyrillic_ES>", do_copy)
-
-    entry.bind("<Control-x>", do_cut)
-    entry.bind("<Control-X>", do_cut)
-    entry.bind("<Control-Cyrillic_che>", do_cut)
-    entry.bind("<Control-Cyrillic_CHE>", do_cut)
+        entry.bind("<KeyPress>", _win_ctrl_key, add="+")
+    else:
+        for seq, fn in (
+            ("<Control-Cyrillic_em>", do_paste),
+            ("<Control-Cyrillic_EM>", do_paste),
+            ("<Control-Cyrillic_ef>", do_select_all),
+            ("<Control-Cyrillic_EF>", do_select_all),
+            ("<Control-Cyrillic_es>", do_copy),
+            ("<Control-Cyrillic_ES>", do_copy),
+            ("<Control-Cyrillic_che>", do_cut),
+            ("<Control-Cyrillic_CHE>", do_cut),
+        ):
+            try:
+                entry.bind(seq, fn)
+            except tk.TclError:
+                pass
 
 
 class SeeAllApp:
@@ -1639,7 +1736,7 @@ class SeeAllApp:
         tk.Label(
             center_box,
             text=EYE_BIG,
-            font=("DejaVu Sans Mono", 11),
+            font=(MONO_FONT, 11),
             fg=PALETTE["gold"],
             bg=PALETTE["bg"],
             justify=tk.LEFT,
@@ -1648,7 +1745,7 @@ class SeeAllApp:
         tk.Label(
             center_box,
             text="Need to see all",
-            font=("DejaVu Sans Mono", 14, "bold"),
+            font=(MONO_FONT, 14, "bold"),
             fg=PALETTE["text"],
             bg=PALETTE["bg"],
         ).pack(pady=(0, 18))
@@ -1672,7 +1769,7 @@ class SeeAllApp:
             insertbackground=PALETTE["gold"],
             selectbackground=PALETTE["gold_bg"],
             selectforeground=PALETTE["gold_hi"],
-            font=("DejaVu Sans Mono", 10),
+            font=(MONO_FONT, 10),
             relief=tk.FLAT,
             bd=0,
             highlightthickness=1,
@@ -1691,7 +1788,7 @@ class SeeAllApp:
             fg=PALETTE["gold_hi"],
             activebackground="#302b1c",
             activeforeground=PALETTE["gold_hi"],
-            font=("DejaVu Sans Mono", 10, "bold"),
+            font=(MONO_FONT, 10, "bold"),
             relief=tk.FLAT,
             bd=0,
             highlightthickness=1,
@@ -1703,7 +1800,6 @@ class SeeAllApp:
         )
         self.welcome_btn.pack(side=tk.LEFT)
 
-        # Workspace screen (20% left / 80% right)
         self.work_frame = tk.Frame(self.root, bg=PALETTE["bg"])
         self.work_frame.grid_rowconfigure(0, weight=1)
         self.work_frame.grid_columnconfigure(0, weight=2, uniform="split")
@@ -1730,7 +1826,7 @@ class SeeAllApp:
             fg=PALETTE["muted"],
             activebackground=PALETTE["btn_hover"],
             activeforeground=PALETTE["gold_hi"],
-            font=("DejaVu Sans Mono", 9, "bold"),
+            font=(MONO_FONT, 9, "bold"),
             relief=tk.FLAT,
             bd=0,
             highlightthickness=1,
@@ -1745,7 +1841,7 @@ class SeeAllApp:
         tk.Label(
             top_nav,
             text="rtsp",
-            font=("DejaVu Sans Mono", 8, "bold"),
+            font=(MONO_FONT, 8, "bold"),
             fg=PALETTE["gold"],
             bg=PALETTE["panel"],
         ).pack(side=tk.LEFT, padx=(8, 0))
@@ -1758,7 +1854,7 @@ class SeeAllApp:
             insertbackground=PALETTE["gold"],
             selectbackground=PALETTE["gold_bg"],
             selectforeground=PALETTE["gold_hi"],
-            font=("DejaVu Sans Mono", 9),
+            font=(MONO_FONT, 9),
             relief=tk.FLAT,
             bd=0,
             highlightthickness=1,
@@ -1780,7 +1876,7 @@ class SeeAllApp:
             fg=PALETTE["gold_hi"],
             activebackground="#302b1c",
             activeforeground=PALETTE["gold_hi"],
-            font=("DejaVu Sans Mono", 8, "bold"),
+            font=(MONO_FONT, 8, "bold"),
             relief=tk.FLAT,
             bd=0,
             highlightthickness=1,
@@ -1800,7 +1896,7 @@ class SeeAllApp:
             fg=PALETTE["muted"],
             activebackground=PALETTE["btn_hover"],
             activeforeground=PALETTE["text"],
-            font=("DejaVu Sans Mono", 8, "bold"),
+            font=(MONO_FONT, 8, "bold"),
             relief=tk.FLAT,
             bd=0,
             highlightthickness=1,
@@ -1820,7 +1916,7 @@ class SeeAllApp:
             fg=PALETTE["muted"],
             activebackground=PALETTE["btn_hover"],
             activeforeground=PALETTE["gold_hi"],
-            font=("DejaVu Sans Mono", 8, "bold"),
+            font=(MONO_FONT, 8, "bold"),
             relief=tk.FLAT,
             bd=0,
             highlightthickness=1,
@@ -1835,7 +1931,7 @@ class SeeAllApp:
         self.side_eye_lbl = tk.Label(
             self.left_col,
             text=SIDE_EYES["idle"],
-            font=("DejaVu Sans Mono", 9),
+            font=(MONO_FONT, 9),
             fg=PALETTE["muted"],
             bg=PALETTE["panel"],
             justify=tk.LEFT,
@@ -1846,7 +1942,7 @@ class SeeAllApp:
         self.summary_label = tk.Label(
             self.left_col,
             text="",
-            font=("DejaVu Sans Mono", 8),
+            font=(MONO_FONT, 8),
             fg=PALETTE["muted"],
             bg=PALETTE["panel"],
             justify=tk.LEFT,
@@ -1859,7 +1955,6 @@ class SeeAllApp:
             lambda e: self.summary_label.configure(wraplength=max(120, e.width - 24)),
         )
 
-        # Right column (80%)
         self.right_col = tk.Frame(
             self.work_frame,
             bg=PALETTE["void"],
@@ -1884,7 +1979,7 @@ class SeeAllApp:
         tk.Label(
             self.vol_bar,
             text="volume",
-            font=("DejaVu Sans Mono", 8),
+            font=(MONO_FONT, 8),
             fg=PALETTE["muted"],
             bg=PALETTE["panel"],
         ).pack(side=tk.LEFT, padx=(0, 8))
@@ -1913,7 +2008,7 @@ class SeeAllApp:
         self.vol_pct_lbl = tk.Label(
             self.vol_bar,
             text="80%",
-            font=("DejaVu Sans Mono", 8),
+            font=(MONO_FONT, 8),
             fg=PALETTE["sand"],
             bg=PALETTE["panel"],
             width=5,
@@ -1939,7 +2034,7 @@ class SeeAllApp:
             insertbackground=PALETTE["gold"],
             selectbackground=PALETTE["gold_bg"],
             selectforeground=PALETTE["gold_hi"],
-            font=("DejaVu Sans Mono", 9),
+            font=(MONO_FONT, 9),
             relief=tk.FLAT,
             bd=0,
             highlightthickness=0,
@@ -2189,7 +2284,7 @@ class SeeAllApp:
             "status: opening video",
             f"codec: {rep.sdp.video_codec or '?'}",
             f"audio: {rep.sdp.audio_codec or 'none'}",
-            f"transport: {'TCP' if rep.tcp_supported is not False else 'UDP'}",
+            f"transport: {'RTSPS' if rep.use_tls else ('TCP' if rep.tcp_supported is not False else 'UDP')}",
         ]
         if rep.rtp_packets:
             lines.append(f"rtp: {rep.rtp_packets} pkts")
